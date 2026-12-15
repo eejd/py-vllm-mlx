@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Real SDK 2 stdio tests for the MCP client (no simulated SDK models)."""
 
+import asyncio
 import os
+import signal
+import socket
 import sys
 import textwrap
 import time
@@ -34,6 +37,16 @@ SERVER_SOURCE = textwrap.dedent(
         raise RuntimeError("boom: " + text)
 
     server.run(transport="stdio")
+    """
+)
+
+# Records its pid and exits before completing the MCP handshake.
+EXITING_SERVER_SOURCE = textwrap.dedent(
+    """
+    import os, sys
+    from pathlib import Path
+    Path(sys.argv[1]).write_text(str(os.getpid()))
+    sys.exit(3)
     """
 )
 
@@ -73,6 +86,12 @@ def _wait_gone(pid: int, timeout: float = 10.0) -> bool:
             return True
         time.sleep(0.05)
     return False
+
+
+def _closed_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
 
 
 @pytest.mark.asyncio
@@ -119,13 +138,80 @@ async def test_missing_command_reports_failure_without_connecting(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_child_exiting_during_handshake_fails_and_leaves_no_child(tmp_path):
+    server = tmp_path / "exiting_server.py"
+    server.write_text(EXITING_SERVER_SOURCE)
+    pid_file = tmp_path / "pid"
+    client = MCPClient(
+        MCPServerConfig(
+            name="exiting",
+            transport=MCPTransport.STDIO,
+            command=_interpreter(),
+            args=[str(server), str(pid_file)],
+            env=None,
+            timeout=10.0,
+        )
+    )
+    try:
+        assert await client.connect() is False
+        assert client.state == MCPServerState.ERROR
+        assert client.get_status().error
+    finally:
+        await client.disconnect()
+    pid = int(pid_file.read_text())
+    assert _wait_gone(pid), f"MCP child {pid} remained after failed connect"
+
+
+@pytest.mark.asyncio
+async def test_sse_connection_refused_is_reported_as_error(tmp_path):
+    port = _closed_loopback_port()
+    client = MCPClient(
+        MCPServerConfig(
+            name="refused",
+            transport=MCPTransport.SSE,
+            url=f"http://127.0.0.1:{port}/sse",
+            timeout=5.0,
+        )
+    )
+    try:
+        assert await client.connect() is False
+        assert client.state == MCPServerState.ERROR
+        assert client.is_connected is False
+        assert client.get_status().error
+    finally:
+        await client.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_call_after_child_killed_mid_session_fails_without_hanging(tmp_path):
+    pid_file = tmp_path / "pid"
+    client = MCPClient(_config(tmp_path, pid_file))
+    try:
+        assert await client.connect()
+        pid = int(pid_file.read_text())
+        os.kill(pid, signal.SIGKILL)
+
+        result = await asyncio.wait_for(
+            client.call_tool("echo", {"text": "after-kill"}, timeout=5.0),
+            timeout=30.0,
+        )
+        assert result.is_error is True
+        assert result.content is None
+    finally:
+        await client.disconnect()
+
+
+@pytest.mark.asyncio
 async def test_disconnect_stops_child_process(tmp_path):
     pid_file = tmp_path / "pid"
     client = MCPClient(_config(tmp_path, pid_file))
-    assert await client.connect()
-    pid = int(pid_file.read_text())
-
-    await client.disconnect()
+    pid = None
+    try:
+        assert await client.connect()
+        pid = int(pid_file.read_text())
+    finally:
+        await client.disconnect()
 
     assert client.is_connected is False
+    assert pid is not None
     assert _wait_gone(pid), f"MCP child {pid} survived disconnect"
