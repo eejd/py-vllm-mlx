@@ -161,6 +161,12 @@ from .cli_arg_types import (
     make_positive_int_arg_parser,
 )
 from .engine import BaseEngine, BatchedEngine, GenerationOutput, SimpleEngine
+from .sampler_readback import (
+    REASON_MULTIPLE_PROMPTS,
+    SamplerReadbackCollector,
+    is_requested,
+    readback_kwargs,
+)
 from .endpoint_model_policies import (
     resolve_embedding_model_name,
     resolve_stt_model_name,
@@ -4716,6 +4722,7 @@ async def _build_chat_streaming_response(
     chat_kwargs,
     total_timeout,
     deadline,
+    sampler_readback=None,
 ) -> tuple[StreamingResponse | Response, bool]:
     """Build a chat stream and report whether caller cleanup remains required."""
     stream_generator = stream_chat_completion(
@@ -4723,6 +4730,7 @@ async def _build_chat_streaming_response(
         messages,
         request,
         metrics_tracker=metrics_tracker,
+        sampler_readback=sampler_readback,
         **chat_kwargs,
     )
     if _response_format_type(request.response_format) in (
@@ -5279,6 +5287,7 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
                             effective_max_tokens,
                             repetition_penalty=comp_rep_penalty,
                             metrics_tracker=tracker,
+                            sampler_readback=_sampler_readback_collector(raw_request),
                         ),
                         "data: [DONE]\n\n",
                     ),
@@ -5296,6 +5305,13 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
         choices = []
         total_completion_tokens = 0
         total_prompt_tokens = 0
+        sampler_readback = _sampler_readback_collector(raw_request)
+        # One collector cannot describe several prompts' samplers; decline
+        # rather than let the last prompt's construction stand for all.
+        readback_sink = _readback_sink(sampler_readback, engine)
+        if readback_sink is not None and len(prompts) > 1:
+            readback_sink.decline(REASON_MULTIPLE_PROMPTS)
+            readback_sink = None
         for i, prompt in enumerate(prompts):
             generate_kwargs = {
                 "prompt": prompt,
@@ -5322,6 +5338,7 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
             mllm_draft = getattr(request, "mllm_draft", None)
             if mllm_draft is not None:
                 generate_kwargs["mllm_draft"] = mllm_draft
+            generate_kwargs.update(readback_kwargs(readback_sink))
             try:
                 if raw_request is None:
                     output = await engine.generate(**generate_kwargs)
@@ -5376,6 +5393,9 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
                 prompt_tokens=total_prompt_tokens,
                 completion_tokens=total_completion_tokens,
                 total_tokens=total_prompt_tokens + total_completion_tokens,
+            ),
+            sampling_readback=(
+                sampler_readback.payload() if sampler_readback is not None else None
             ),
         )
     finally:
@@ -5471,12 +5491,16 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
         return Response(status_code=499)
 
     release_on_exit = True
+    sampler_readback = _sampler_readback_collector(raw_request)
     try:
         try:
             prepared = _prepare_chat_completion_invocation(
                 engine,
                 request,
                 effective_max_tokens,
+            )
+            prepared.chat_kwargs.update(
+                readback_kwargs(_readback_sink(sampler_readback, engine))
             )
         except UnsafeRemoteURLError as exc:
             tracker.finish(result="client_error")
@@ -5492,6 +5516,7 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
                 prepared.chat_kwargs,
                 total_timeout,
                 deadline,
+                sampler_readback=sampler_readback,
             )
             return response
 
@@ -5574,6 +5599,9 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
             ),
             generation_metadata=_generation_metadata(
                 prepared.thinking_processor, output
+            ),
+            sampling_readback=(
+                sampler_readback.payload() if sampler_readback is not None else None
             ),
         )
     finally:
@@ -6501,6 +6529,20 @@ async def _stream_anthropic_messages(
 # =============================================================================
 
 
+def _sampler_readback_collector(raw_request) -> SamplerReadbackCollector | None:
+    """Allocate a per-request collector only for an explicit opt-in header."""
+    if not is_requested(getattr(raw_request, "headers", None)):
+        return None
+    return SamplerReadbackCollector()
+
+
+def _readback_sink(collector: SamplerReadbackCollector | None, engine: BaseEngine):
+    """Return the sink only for engines whose construction path is covered."""
+    if collector is None or not isinstance(engine, SimpleEngine):
+        return None
+    return collector.sink
+
+
 async def stream_completion(
     engine: BaseEngine,
     prompt: str,
@@ -6508,6 +6550,7 @@ async def stream_completion(
     max_tokens: int,
     repetition_penalty: float | None = None,
     metrics_tracker=None,
+    sampler_readback=None,
 ) -> AsyncIterator[str]:
     """Stream completion response."""
     result = "success"
@@ -6537,6 +6580,9 @@ async def stream_completion(
     if mllm_draft is not None:
         generate_kwargs["mllm_draft"] = mllm_draft
 
+    generate_kwargs.update(
+        readback_kwargs(_readback_sink(sampler_readback, engine))
+    )
     try:
         async for output in engine.stream_generate(**generate_kwargs):
             if metrics_tracker is not None:
@@ -6569,6 +6615,16 @@ async def stream_completion(
             if output.finished:
                 data["usage"] = get_usage(output).model_dump()
             yield f"data: {json.dumps(data)}\n\n"
+        if sampler_readback is not None:
+            readback = {
+                "id": f"cmpl-{uuid.uuid4().hex[:8]}",
+                "object": "text_completion",
+                "created": int(time.time()),
+                "model": _response_model_name(request.model),
+                "choices": [],
+                "sampling_readback": sampler_readback.payload(),
+            }
+            yield f"data: {json.dumps(readback)}\n\n"
     except HTTPException as exc:
         result = _metrics_result_from_status(exc.status_code)
         raise
@@ -6593,6 +6649,7 @@ async def stream_chat_completion(
     messages: list,
     request: ChatCompletionRequest,
     metrics_tracker=None,
+    sampler_readback=None,
     **kwargs,
 ) -> AsyncIterator[str]:
     """Stream chat completion response."""
@@ -7130,6 +7187,14 @@ async def stream_chat_completion(
             )
             yield f"data: {usage_chunk.model_dump_json()}\n\n"
 
+        if sampler_readback is not None:
+            readback_chunk = ChatCompletionChunk(
+                id=response_id,
+                model=_response_model_name(request.model),
+                choices=[],
+                sampling_readback=sampler_readback.payload(),
+            )
+            yield f"data: {readback_chunk.model_dump_json()}\n\n"
         yield "data: [DONE]\n\n"
     except HTTPException as exc:
         result_label = _metrics_result_from_status(exc.status_code)
