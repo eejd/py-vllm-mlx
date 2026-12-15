@@ -15,6 +15,7 @@ import uuid
 from typing import Any, Literal
 
 from pydantic import AliasChoices, BaseModel, Field, model_serializer, model_validator
+from ..sampler_readback import omit_absent_readback
 
 # =============================================================================
 # Content Types (for multimodal messages)
@@ -326,6 +327,11 @@ class ChatCompletionResponse(BaseModel):
     choices: list[ChatCompletionChoice]
     usage: Usage = Field(default_factory=Usage)
     generation_metadata: GenerationMetadata | None = None
+    sampling_readback: dict | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_readback(self, handler):
+        return omit_absent_readback(handler(self))
 
 
 # =============================================================================
@@ -382,6 +388,11 @@ class CompletionResponse(BaseModel):
     model: str
     choices: list[CompletionChoice]
     usage: Usage = Field(default_factory=Usage)
+    sampling_readback: dict | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_readback(self, handler):
+        return omit_absent_readback(handler(self))
 
 
 # =============================================================================
@@ -630,3 +641,8 @@ class ChatCompletionChunk(BaseModel):
     choices: list[ChatCompletionChunkChoice]
     usage: Usage | None = None  # Included when stream_options.include_usage=true
     generation_metadata: GenerationMetadata | None = None
+    sampling_readback: dict | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_readback(self, handler):
+        return omit_absent_readback(handler(self))

@@ -40,6 +40,13 @@ from ..utils.tokenizer import (
     eos_ignoring_tokenizer,
     unfiltered_tokenizer,
 )
+from ..sampler_readback import (
+    REASON_PATH_NOT_COVERED,
+    REASON_SPECULATIVE_PATH,
+    SAMPLER_READBACK_KWARG,
+    readback_kwargs,
+    record_constructed,
+)
 from .base import (
     BaseEngine,
     EngineBusy,
@@ -1546,6 +1553,7 @@ class SimpleEngine(BaseEngine):
         # the prompt string is tokenized with the tokenizer's BOS (see
         # ``utils.tokenizer.encode_prompt``), the same for the batched engine.
         add_special_tokens = kwargs.pop("add_special_tokens", None)
+        sampler_readback_sink = kwargs.pop(SAMPLER_READBACK_KWARG, None)
         # Per-request specprefill overrides (from extra_body)
         specprefill_override = kwargs.pop("specprefill", None)
         specprefill_keep_pct_override = kwargs.pop("specprefill_keep_pct", None)
@@ -1584,6 +1592,9 @@ class SimpleEngine(BaseEngine):
                     use_specprefill = False
 
                 if use_specprefill:
+                    record_constructed(
+                        sampler_readback_sink, {}, reason=REASON_SPECULATIVE_PATH
+                    )
                     specprefill_stream = self._stream_generate_specprefill(
                         prompt,
                         tokens_list,
@@ -1643,6 +1654,9 @@ class SimpleEngine(BaseEngine):
                         max_tokens=max_tokens,
                         temperature=temperature,
                         top_p=top_p,
+                        **readback_kwargs(
+                            sampler_readback_sink if not self._is_mllm else None
+                        ),
                         stop=stop,
                         add_special_tokens=add_special_tokens,
                         **kwargs,
@@ -1797,6 +1811,7 @@ class SimpleEngine(BaseEngine):
         # Read before an mlx-vlm route consumes it: False means the text is
         # returned as generated, whichever decoder produced it.
         skip_special = bool(kwargs.get("skip_special_tokens", True))
+        sampler_readback_sink = kwargs.pop(SAMPLER_READBACK_KWARG, None)
 
         async def aggregate_stream_chat() -> GenerationOutput:
             final_output = GenerationOutput(text="")
@@ -1809,6 +1824,7 @@ class SimpleEngine(BaseEngine):
                 images=images,
                 videos=videos,
                 chat_template_kwargs=chat_template_kwargs,
+                **readback_kwargs(sampler_readback_sink),
                 **kwargs,
             ):
                 final_output = output
@@ -1897,6 +1913,7 @@ class SimpleEngine(BaseEngine):
                 top_p=top_p,
                 tools=template_tools,
                 chat_template_kwargs=chat_template_kwargs,
+                **readback_kwargs(sampler_readback_sink),
                 **kwargs,
             )
             text = clean_output_text(output.text, skip_special)
@@ -2186,6 +2203,7 @@ class SimpleEngine(BaseEngine):
         if not self._loaded:
             await self.start()
 
+        sampler_readback_sink = kwargs.pop(SAMPLER_READBACK_KWARG, None)
         chat_template_kwargs = dict(kwargs.pop("chat_template_kwargs", {}) or {})
         mllm_draft_requested = bool(kwargs.pop("mllm_draft", self._default_mllm_draft))
         has_media = has_media_content(messages)
@@ -2213,6 +2231,7 @@ class SimpleEngine(BaseEngine):
                 temperature,
                 top_p,
                 tools=template_tools,
+                **readback_kwargs(sampler_readback_sink),
                 **kwargs,
             )
             async with aclosing(text_stream):
@@ -2532,6 +2551,16 @@ class SimpleEngine(BaseEngine):
 
                 model = self._model.model
                 sampler = make_sampler(temp=temperature, top_p=top_p)
+                # The cache branch constructs only temperature and top_p; the
+                # other canonical fields stay unknown rather than echoed.
+                record_constructed(
+                    sampler_readback_sink,
+                    {
+                        "temperature": temperature,
+                        "top_p": top_p,
+                        "max_tokens": max_tokens,
+                    },
+                )
 
                 cache_key = list(full_tokens_list or [])
                 prefix_trie_hit = False
@@ -2753,6 +2782,7 @@ class SimpleEngine(BaseEngine):
                     temperature=temperature,
                     top_p=top_p,
                     add_special_tokens=prompt_kind,
+                    **readback_kwargs(sampler_readback_sink),
                     **kwargs,
                 )
                 async with aclosing(fallback_stream):
@@ -2768,6 +2798,7 @@ class SimpleEngine(BaseEngine):
             temperature=temperature,
             top_p=top_p,
             add_special_tokens=prompt_kind,
+            **readback_kwargs(sampler_readback_sink),
             **kwargs,
         )
         async with aclosing(fallback_stream):
@@ -3035,6 +3066,7 @@ class SimpleEngine(BaseEngine):
         generation_tokenizer = _request_tokenizer(
             self._text_tokenizer, ignore_eos, skip_special
         )
+        sampler_readback_sink = kwargs.pop(SAMPLER_READBACK_KWARG, None)
         abort_event = threading.Event()
 
         # Apply chat template for full prompt
@@ -3060,6 +3092,25 @@ class SimpleEngine(BaseEngine):
         all_processors = (external_logits_processors or []) + (penalty_processors or [])
         custom_logits_active = bool(all_processors)
         max_tokens = max_tokens or 4096
+        if self._mtp or self._draft_model is not None:
+            readback_reason = REASON_SPECULATIVE_PATH
+        elif external_logits_processors:
+            readback_reason = REASON_PATH_NOT_COVERED
+        else:
+            readback_reason = None
+        record_constructed(
+            sampler_readback_sink,
+            {
+                "temperature": temperature,
+                "top_p": top_p,
+                "top_k": top_k,
+                "min_p": min_p,
+                "presence_penalty": presence_penalty,
+                "repetition_penalty": repetition_penalty,
+                "max_tokens": max_tokens,
+            },
+            reason=readback_reason,
+        )
 
         # --- System prompt KV caching ---
         backbone_cache = None  # Backbone-only cache (no MTP), used by both paths
