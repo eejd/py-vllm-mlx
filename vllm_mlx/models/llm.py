@@ -11,6 +11,12 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Union
 
+from ..sampler_readback import (
+    REASON_PATH_NOT_COVERED,
+    REASON_SPECULATIVE_PATH,
+    record_constructed,
+)
+
 from ..utils.tokenizer import (
     encode_prompt,
     eos_ignoring_tokenizer,
@@ -206,6 +212,8 @@ class MLXLanguageModel:
         ignore_eos: bool = False,
         skip_special_tokens: bool = True,
         add_special_tokens: bool | None = None,
+        *,
+        sampler_readback_sink=None,
         **kwargs,
     ) -> GenerationOutput:
         """
@@ -246,6 +254,24 @@ class MLXLanguageModel:
         sampler = self._create_sampler(temperature, top_p, top_k, min_p)
         penalty_processors = self._create_logits_processors(
             presence_penalty, repetition_penalty
+        )
+        readback_reason = (
+            REASON_SPECULATIVE_PATH
+            if self._mtp
+            else REASON_PATH_NOT_COVERED if logits_processors else None
+        )
+        record_constructed(
+            sampler_readback_sink,
+            {
+                "temperature": temperature,
+                "top_p": top_p,
+                "top_k": top_k,
+                "min_p": min_p,
+                "presence_penalty": presence_penalty,
+                "repetition_penalty": repetition_penalty,
+                "max_tokens": max_tokens,
+            },
+            reason=readback_reason,
         )
         # Merge any externally-provided logits_processors with penalty processors
         all_processors = penalty_processors or []
@@ -298,6 +324,8 @@ class MLXLanguageModel:
         ignore_eos: bool = False,
         skip_special_tokens: bool = True,
         add_special_tokens: bool | None = None,
+        *,
+        sampler_readback_sink=None,
         **kwargs,
     ) -> Iterator[StreamingOutput]:
         """
@@ -334,6 +362,24 @@ class MLXLanguageModel:
         sampler = self._create_sampler(temperature, top_p, top_k, min_p)
         penalty_processors = self._create_logits_processors(
             presence_penalty, repetition_penalty
+        )
+        readback_reason = (
+            REASON_SPECULATIVE_PATH
+            if self._mtp
+            else REASON_PATH_NOT_COVERED if logits_processors else None
+        )
+        record_constructed(
+            sampler_readback_sink,
+            {
+                "temperature": temperature,
+                "top_p": top_p,
+                "top_k": top_k,
+                "min_p": min_p,
+                "presence_penalty": presence_penalty,
+                "repetition_penalty": repetition_penalty,
+                "max_tokens": max_tokens,
+            },
+            reason=readback_reason,
         )
         # Merge any externally-provided logits_processors with penalty processors
         all_processors = None
