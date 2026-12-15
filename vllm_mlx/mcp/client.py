@@ -178,8 +178,8 @@ class MCPClient:
         result = await self._session.initialize()
         logger.debug(
             f"MCP server '{self.name}' initialized: "
-            f"protocol={result.protocolVersion}, "
-            f"server={result.serverInfo.name if result.serverInfo else 'unknown'}"
+            f"protocol={result.protocol_version}, "
+            f"server={result.server_info.name if result.server_info else 'unknown'}"
         )
 
     async def _discover_tools(self):
@@ -196,9 +196,7 @@ class MCPClient:
                     server_name=self.name,
                     name=tool.name,
                     description=tool.description or "",
-                    input_schema=(
-                        tool.inputSchema if hasattr(tool, "inputSchema") else {}
-                    ),
+                    input_schema=tool.input_schema or {},
                 )
                 self._tools.append(mcp_tool)
                 logger.debug(f"Discovered tool: {mcp_tool.full_name}")
@@ -282,7 +280,7 @@ class MCPClient:
             return MCPToolResult(
                 tool_name=tool_name,
                 content=content,
-                is_error=result.isError if hasattr(result, "isError") else False,
+                is_error=bool(result.is_error),
             )
 
         except asyncio.TimeoutError:
