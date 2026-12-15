@@ -11,7 +11,7 @@ a collector.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from typing import Any
 
 SAMPLER_READBACK_HEADER = "X-QuantBench-Sampler-Readback"
@@ -21,6 +21,7 @@ SOURCE = "sampler-construction"
 REASON_PATH_NOT_COVERED = "path-not-covered"
 REASON_SPECULATIVE_PATH = "speculative-path-not-covered"
 REASON_MULTIPLE_PROMPTS = "multiple-prompts"
+REASON_NO_FINITE_VALUES = "no-finite-canonical-values"
 
 SAMPLER_FIELDS = (
     "temperature",
@@ -59,11 +60,15 @@ class SamplerReadbackSink:
 
     def __call__(self, constructed: Mapping[str, Any]) -> None:
         # Only the allowlisted canonical fields are kept; anything else is ignored.
-        self._values = {
+        values = {
             field: constructed[field]
             for field in READBACK_FIELDS
             if field in constructed and _finite_number(constructed[field])
         }
+        if not values:
+            self.decline(REASON_NO_FINITE_VALUES)
+            return
+        self._values = values
         self._reason = None
 
     def decline(self, reason: str) -> None:

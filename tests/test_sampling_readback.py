@@ -101,7 +101,9 @@ def stub_mlx(monkeypatch):
     mlx_lm.generate = generate
     def stream_generate(model, tokenizer, prompt, **kwargs):
         calls["generate"].append(kwargs)
-        return iter(())
+        yield SimpleNamespace(
+            text="hi", token=1, finish_reason="stop", prompt_tokens=1
+        )
 
     mlx_lm.stream_generate = stream_generate
     monkeypatch.setitem(sys.modules, "mlx_lm", mlx_lm)
@@ -430,3 +432,102 @@ def test_cache_branch_records_only_constructed_fields(monkeypatch):
         "repetition_penalty",
     }
     assert payload["reason"] is None
+
+
+def test_e2e_streaming_include_usage_keeps_readback_before_done(e2e):
+    body = {**BODY, "stream": True, "stream_options": {"include_usage": True}}
+    resp = _post(server.app, "/v1/chat/completions", body, HEADER)
+    assert resp.status_code == 200, resp.text
+    assert resp.text.rstrip().endswith("data: [DONE]")
+    events = _sse_events(resp.text)
+    assert "usage" in events[-2] and "sampling_readback" not in events[-2]
+    assert "sampling_readback" in events[-1]
+
+
+
+
+
+
+
+
+def test_e2e_mid_stream_engine_error_emits_no_readback_event(e2e, monkeypatch):
+    def failing_stream(model, tokenizer, prompt, **kwargs):
+        e2e.mlx["generate"].append(kwargs)
+        yield SimpleNamespace(text="hi", token=1, finish_reason=None, prompt_tokens=1)
+        raise RuntimeError("engine failed mid-stream")
+
+    monkeypatch.setattr(sys.modules["mlx_lm"], "stream_generate", failing_stream)
+    body = {**BODY, "stream": True}
+    resp = _post(server.app, "/v1/chat/completions", body, HEADER)
+    assert "sampling_readback" not in resp.text
+
+
+def _direct_engine(model):
+    engine = simple_mod.SimpleEngine("fake-model")
+    engine._model = model
+    engine._loaded = True
+    engine._text_tokenizer = model.tokenizer
+    engine._is_mllm = False
+    engine._mtp = False
+    engine._draft_model = None
+    return engine
+
+
+async def _drain(agen):
+    async for _ in agen:
+        pass
+
+
+def test_specprefill_draft_path_declines_with_speculative_reason(monkeypatch):
+    model = SimpleNamespace(
+        tokenizer=SimpleNamespace(bos_token=None, encode=lambda text, **kw: [1, 2]),
+    )
+    engine = _direct_engine(model)
+    engine._draft_model = object()
+    engine._specprefill_threshold = 0
+
+    async def no_tokens(*args, **kwargs):
+        if False:
+            yield None
+
+    monkeypatch.setattr(engine, "_stream_generate_specprefill", no_tokens)
+    collector = sr.SamplerReadbackCollector()
+
+    asyncio.run(
+        _drain(
+            engine._stream_generate_impl(
+                "hi", max_tokens=4, temperature=0.2, top_p=0.9,
+                **{sr.SAMPLER_READBACK_KWARG: collector.sink},
+            )
+        )
+    )
+    payload = collector.payload()
+    assert payload["values"] == {}
+    assert payload["reason"] == sr.REASON_SPECULATIVE_PATH
+
+
+def test_mllm_stream_generate_drops_sink_before_mlx(monkeypatch):
+    recorded = {}
+
+    def stream_generate(prompt=None, **kwargs):
+        recorded.update(kwargs)
+        yield SimpleNamespace(text="hi", token=1, finish_reason="stop", prompt_tokens=1)
+
+    model = SimpleNamespace(
+        stream_generate=stream_generate,
+        tokenizer=SimpleNamespace(bos_token=None, encode=lambda text, **kw: [1]),
+    )
+    engine = _direct_engine(model)
+    engine._is_mllm = True
+    collector = sr.SamplerReadbackCollector()
+
+    asyncio.run(
+        _drain(
+            engine._stream_generate_impl(
+                "hi", max_tokens=4, temperature=0.2, top_p=0.9,
+                **{sr.SAMPLER_READBACK_KWARG: collector.sink},
+            )
+        )
+    )
+    assert sr.SAMPLER_READBACK_KWARG not in recorded
+    assert collector.payload()["values"] == {}

@@ -164,6 +164,7 @@ class MLXLanguageModel:
         repetition_penalty: float = 1.0,
         stop: list[str] | None = None,
         logits_processors: list | None = None,
+        *,
         sampler_readback_sink=None,
         **kwargs,
     ) -> GenerationOutput:
@@ -204,15 +205,15 @@ class MLXLanguageModel:
         )
         record_constructed(
             sampler_readback_sink,
-                {
-                    "temperature": temperature,
-                    "top_p": top_p,
-                    "top_k": top_k,
-                    "min_p": min_p,
-                    "presence_penalty": presence_penalty,
-                    "repetition_penalty": repetition_penalty,
-                    "max_tokens": max_tokens,
-                },
+            {
+                "temperature": temperature,
+                "top_p": top_p,
+                "top_k": top_k,
+                "min_p": min_p,
+                "presence_penalty": presence_penalty,
+                "repetition_penalty": repetition_penalty,
+                "max_tokens": max_tokens,
+            },
             reason=readback_reason,
         )
         # Merge any externally-provided logits_processors with penalty processors
@@ -255,8 +256,9 @@ class MLXLanguageModel:
         repetition_penalty: float = 1.0,
         stop: list[str] | None = None,
         logits_processors: list | None = None,
-        sampler_readback_sink=None,
         prompt_cache=None,
+        *,
+        sampler_readback_sink=None,
         **kwargs,
     ) -> Iterator[StreamingOutput]:
         """
@@ -294,15 +296,15 @@ class MLXLanguageModel:
         )
         record_constructed(
             sampler_readback_sink,
-                {
-                    "temperature": temperature,
-                    "top_p": top_p,
-                    "top_k": top_k,
-                    "min_p": min_p,
-                    "presence_penalty": presence_penalty,
-                    "repetition_penalty": repetition_penalty,
-                    "max_tokens": max_tokens,
-                },
+            {
+                "temperature": temperature,
+                "top_p": top_p,
+                "top_k": top_k,
+                "min_p": min_p,
+                "presence_penalty": presence_penalty,
+                "repetition_penalty": repetition_penalty,
+                "max_tokens": max_tokens,
+            },
             reason=readback_reason,
         )
         # Merge any externally-provided logits_processors with penalty processors
