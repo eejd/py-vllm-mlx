@@ -271,6 +271,11 @@ def test_e2e_external_logits_processors_report_reason_not_stale(e2e):
 def test_e2e_simple_engine_text_path_sink_called_once_with_constructor_values(e2e):
     engine = e2e.engine
     collector = sr.SamplerReadbackCollector()
+    sink_calls = []
+
+    def counting_sink(*args, **kwargs):
+        sink_calls.append((args, kwargs))
+        return collector.sink(*args, **kwargs)
 
     async def run():
         return await engine.chat(
@@ -278,10 +283,11 @@ def test_e2e_simple_engine_text_path_sink_called_once_with_constructor_values(e2
             max_tokens=8,
             temperature=0.6,
             top_p=0.5,
-            **{sr.SAMPLER_READBACK_KWARG: collector.sink},
+            **{sr.SAMPLER_READBACK_KWARG: counting_sink},
         )
 
     asyncio.run(run())
+    assert len(sink_calls) == 1
     values = collector.payload()["values"]
     assert values["temperature"] == 0.6
     assert values["top_p"] == 0.5
@@ -486,7 +492,10 @@ def test_specprefill_draft_path_declines_with_speculative_reason(monkeypatch):
     engine._draft_model = object()
     engine._specprefill_threshold = 0
 
+    specprefill_kwargs = {}
+
     async def no_tokens(*args, **kwargs):
+        specprefill_kwargs.update(kwargs)
         if False:
             yield None
 
@@ -504,6 +513,7 @@ def test_specprefill_draft_path_declines_with_speculative_reason(monkeypatch):
     payload = collector.payload()
     assert payload["values"] == {}
     assert payload["reason"] == sr.REASON_SPECULATIVE_PATH
+    assert sr.SAMPLER_READBACK_KWARG not in specprefill_kwargs
 
 
 def test_mllm_stream_generate_drops_sink_before_mlx(monkeypatch):
@@ -530,4 +540,6 @@ def test_mllm_stream_generate_drops_sink_before_mlx(monkeypatch):
         )
     )
     assert sr.SAMPLER_READBACK_KWARG not in recorded
-    assert collector.payload()["values"] == {}
+    payload = collector.payload()
+    assert payload["values"] == {}
+    assert payload["reason"] == sr.REASON_PATH_NOT_COVERED

@@ -330,7 +330,7 @@ class ChatCompletionResponse(BaseModel):
     sampling_readback: dict | None = None
 
     @model_serializer(mode="wrap")
-    def _omit_absent_readback(self, handler):
+    def _omit_absent_readback(self, handler) -> dict[str, Any]:
         return omit_absent_readback(handler(self))
 
 
@@ -391,7 +391,7 @@ class CompletionResponse(BaseModel):
     sampling_readback: dict | None = None
 
     @model_serializer(mode="wrap")
-    def _omit_absent_readback(self, handler):
+    def _omit_absent_readback(self, handler) -> dict[str, Any]:
         return omit_absent_readback(handler(self))
 
 
@@ -644,5 +644,5 @@ class ChatCompletionChunk(BaseModel):
     sampling_readback: dict | None = None
 
     @model_serializer(mode="wrap")
-    def _omit_absent_readback(self, handler):
+    def _omit_absent_readback(self, handler) -> dict[str, Any]:
         return omit_absent_readback(handler(self))
